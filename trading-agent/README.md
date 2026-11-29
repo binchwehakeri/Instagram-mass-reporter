@@ -29,7 +29,25 @@ cp .env.example .env      # then fill in ANTHROPIC_API_KEY
 python -m agent.backtest --symbol BTC/USDT --timeframe 1h --bars 3000
 ```
 
-Claude can only *filter* signals. If the rules lose badly here, change the strategy (`agent/strategy.py`) before doing anything else.
+Claude can only *filter* signals. If the rules lose badly here, change the strategy before doing anything else. Kraken only serves about 720 candles; for a longer history use another public price source, e.g. `--exchange bitstamp --bars 20000`.
+
+## 1b. Tune the strategy settings (free, no keys)
+
+```bash
+python -m agent.tune --symbols BTC/USD,ETH/USD --exchange bitstamp
+```
+
+This tries 1,296 combinations of candle size, EMA lengths, RSI limits, stop and take-profit distances (about a minute). To avoid settings that only fit the past:
+
+1. History is split by time: the first 70% is **TRAIN**, the last 30% is **TEST**.
+2. Every combination is scored on TRAIN only, across all symbols together.
+3. The top 10 are run once on TEST, which the search never saw. **Believe the TEST columns**; TRAIN numbers are always too optimistic.
+
+It ends with a verdict: **PROMISING**, **WEAK**, or **NOT READY**. For PROMISING or WEAK, it prints the `.env` lines for the best setting, so you can paper trade it. Everything is saved to `data/tune_results.csv`.
+
+Options: `--timeframes 1h,4h` (default), `--days 900` (default), `--min-trades 30`, `--refresh` (re-download).
+
+Don't rerun the tuner over and over until TEST looks good. Each extra look at TEST makes it less trustworthy. Use the verdict once, then judge with paper trading.
 
 ## 2. Paper trade (default)
 
@@ -93,12 +111,13 @@ The tests use a fake broker and a fake reviewer, so they need no network and no 
 
 | File | Role |
 |---|---|
-| `agent/strategy.py` | Rules: EMA 12/26 crossover, 200 EMA trend filter, RSI filter |
+| `agent/strategy.py` | Rules: EMA crossover, trend-EMA filter, RSI filter (default 12/26/200; settable in `.env`) |
 | `agent/reviewer.py` | Claude review (structured output, with a fallback model if Claude declines) |
 | `agent/risk.py` | Hard limits, position sizing, stops, daily state |
 | `agent/broker.py` | ccxt paper broker and live broker |
 | `agent/main.py` | The trading loop |
 | `agent/backtest.py` | Historical test of rules plus risk limits |
+| `agent/tune.py` | Settings search with a train/test split |
 | `agent/journal.py` | SQLite audit log |
 
 ## Cost

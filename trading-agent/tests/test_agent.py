@@ -10,7 +10,7 @@ from agent.indicators import atr, ema, rsi
 from agent.main import TradingAgent
 from agent.reviewer import Decision
 from agent.risk import Position, RiskManager, RiskState
-from agent.strategy import generate_signal
+from agent.strategy import StrategyParams, generate_signal
 
 
 @pytest.fixture
@@ -201,6 +201,92 @@ def test_agent_respects_veto_and_low_confidence(settings):
         agent.cycle()
         assert not agent.state.positions
         assert broker.held == {}
+
+
+def _reference_backtest(s, symbol, df, p):
+    """Slow, obviously-correct replay: call the live signal function on every bar."""
+    from agent.broker import PAPER_FEE, PAPER_SLIPPAGE
+
+    rm = RiskManager(s, RiskState(), use_kill_switch=False)
+    cash, qty, pos, trades = s.paper_starting_cash, 0.0, None, []
+    for i in range(p.warmup + 2, len(df)):
+        window = df.iloc[: i + 1]
+        bar = window.iloc[-1]
+        price = float(bar.close)
+        rm.start_of_cycle(cash + qty * price, now=bar.name.to_pydatetime())
+        if pos:
+            exit_px = pos.stop if bar.low <= pos.stop else pos.take_profit if bar.high >= pos.take_profit else None
+            if exit_px is None and generate_signal(symbol, window, True, p).action == "sell":
+                exit_px = price
+            if exit_px is not None:
+                px = exit_px * (1 - PAPER_SLIPPAGE)
+                cash += qty * px * (1 - PAPER_FEE)
+                trades.append((px - pos.entry) / pos.entry - 2 * PAPER_FEE)
+                qty, pos = 0.0, None
+                rm.record_trade()
+        else:
+            sig = generate_signal(symbol, window, False, p)
+            if sig.action == "buy" and rm.can_open()[0]:
+                q, _ = rm.size_buy(symbol=symbol, price=price, atr=sig.atr, equity=cash, cash=cash,
+                                   exposure={symbol: 0.0}, claude_fraction=1.0)
+                if q > 0:
+                    px = price * (1 + PAPER_SLIPPAGE)
+                    cash -= q * px * (1 + PAPER_FEE)
+                    qty = q
+                    stop, tp = rm.stops_for(px, sig.atr)
+                    pos = Position(q, px, stop, tp, "")
+                    rm.record_trade()
+    return trades, cash + qty * float(df.close.iloc[-1])
+
+
+def _random_df(seed, n=900):
+    rng = np.random.default_rng(seed)
+    c = 100 * np.exp(np.cumsum(rng.normal(0, 0.012, n)))
+    idx = pd.date_range("2026-01-01", periods=n, freq="h", tz="UTC")
+    return pd.DataFrame({"open": c, "high": c * (1 + rng.uniform(0, 0.012, n)),
+                         "low": c * (1 - rng.uniform(0, 0.012, n)), "close": c,
+                         "volume": rng.uniform(50, 150, n)}, index=idx)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("params", [StrategyParams(), StrategyParams(8, 21, 100, 60, 75)])
+def test_fast_backtest_matches_bar_by_bar_replay(settings, seed, params):
+    from agent.backtest import prepare, simulate
+
+    df = _random_df(seed)
+    ref_trades, ref_equity = _reference_backtest(settings, "BTC/USDT", df, params)
+    r = simulate(settings, prepare(df, params), params, "BTC/USDT")
+    assert r["trade_returns"] == pytest.approx(ref_trades)
+    assert r["total_return"] == pytest.approx(ref_equity / settings.paper_starting_cash - 1)
+    assert len(ref_trades) > 0  # the comparison is meaningful
+
+
+def test_strategy_params_from_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("EMA_FAST", "8")
+    monkeypatch.setenv("EMA_SLOW", "21")
+    monkeypatch.setenv("EMA_TREND", "100")
+    monkeypatch.setenv("RSI_BUY_MAX", "60")
+    s = Settings()
+    s.data_dir = tmp_path
+    s.validate()
+    assert s.strategy == StrategyParams(8, 21, 100, 60, 80)
+    s.ema_slow = 5
+    with pytest.raises(ValueError):
+        s.validate()
+
+
+def test_tuner_train_test_split_uses_separate_periods(settings):
+    from agent.backtest import prepare
+    from agent.tune import evaluate
+
+    p = StrategyParams(8, 21, 100, 60, 75)
+    df = _random_df(5, 2000)
+    pre = {"BTC/USDT": (prepare(df, p), 1400)}
+    train = evaluate(settings, pre, p, 2.0, 4.0, "train")
+    test = evaluate(settings, pre, p, 2.0, 4.0, "test")
+    full = evaluate(settings, {"BTC/USDT": (prepare(df, p), len(df))}, p, 2.0, 4.0, "train")
+    assert train["trades"] > 0 and test["trades"] > 0
+    assert train["trades"] + test["trades"] <= full["trades"] + 1  # at most one trade cut by the split
 
 
 def test_review_failure_skips_buy(settings):

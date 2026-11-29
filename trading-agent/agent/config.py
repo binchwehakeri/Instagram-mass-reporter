@@ -61,6 +61,13 @@ class Settings:
     take_profit_atr_mult: float = field(default_factory=lambda: _f("TAKE_PROFIT_ATR_MULT", 4.0))
     min_order_usd: float = field(default_factory=lambda: _f("MIN_ORDER_USD", 10))
 
+    # strategy rules (see agent/strategy.py; tune with `python -m agent.tune`)
+    ema_fast: int = field(default_factory=lambda: _i("EMA_FAST", 12))
+    ema_slow: int = field(default_factory=lambda: _i("EMA_SLOW", 26))
+    ema_trend: int = field(default_factory=lambda: _i("EMA_TREND", 200))
+    rsi_buy_max: float = field(default_factory=lambda: _f("RSI_BUY_MAX", 70))
+    rsi_exit: float = field(default_factory=lambda: _f("RSI_EXIT", 80))
+
     # Claude
     claude_model: str = field(default_factory=lambda: os.getenv("CLAUDE_MODEL", "claude-opus-5-5"))
     claude_effort: str = field(default_factory=lambda: os.getenv("CLAUDE_EFFORT", "medium"))
@@ -73,6 +80,12 @@ class Settings:
     def kill_switch(self) -> Path:
         """Create this file (e.g. `touch data/STOP`) to halt all new trading."""
         return self.data_dir / "STOP"
+
+    @property
+    def strategy(self):
+        from .strategy import StrategyParams
+
+        return StrategyParams(self.ema_fast, self.ema_slow, self.ema_trend, self.rsi_buy_max, self.rsi_exit)
 
     @property
     def quote_currency(self) -> str:
@@ -88,6 +101,8 @@ class Settings:
             v = getattr(self, name)
             if not 0 < v <= 1:
                 raise ValueError(f"{name} must be in (0, 1], got {v}")
+        if not 2 <= self.ema_fast < self.ema_slow < self.ema_trend <= 600:
+            raise ValueError("need 2 <= EMA_FAST < EMA_SLOW < EMA_TREND <= 600")
         if self.mode == "live":
             if self.live_confirm != LIVE_CONFIRM_PHRASE:
                 raise SystemExit(
