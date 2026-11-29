@@ -93,13 +93,14 @@ class RiskManager:
         cash: float,
         exposure: dict[str, float],
         claude_fraction: float,
+        stop_distance: float | None = None,
     ) -> tuple[float, str]:
         """Return (base-currency quantity, explanation). Quantity 0 means don't trade."""
-        if price <= 0 or atr <= 0 or equity <= 0:
-            return 0.0, "invalid price/atr/equity"
+        stop_dist = stop_distance if stop_distance is not None else atr * self.s.stop_atr_mult
+        if price <= 0 or stop_dist <= 0 or equity <= 0:
+            return 0.0, "invalid price/stop distance/equity"
         claude_fraction = max(0.0, min(1.0, claude_fraction))
 
-        stop_dist = atr * self.s.stop_atr_mult
         by_risk = equity * self.s.risk_per_trade_pct / stop_dist * price  # in quote currency
         by_symbol = equity * self.s.max_position_pct - exposure.get(symbol, 0.0)
         by_total = equity * self.s.max_total_exposure_pct - sum(exposure.values())

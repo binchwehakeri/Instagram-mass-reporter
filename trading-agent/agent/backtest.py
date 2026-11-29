@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .broker import PAPER_FEE, PAPER_SLIPPAGE, make_exchange
+from .broker import PAPER_SLIPPAGE, make_exchange
 from .config import Settings
 from .indicators import add_indicators, ohlcv_to_df
 from .risk import Position, RiskManager, RiskState
@@ -107,6 +107,7 @@ def simulate(s: Settings, x: Prepared, p: StrategyParams, symbol: str = "SYM",
     buy_idx = np.flatnonzero(buy[first:end]) + first
 
     rm = RiskManager(s, RiskState(), use_kill_switch=False)
+    PAPER_FEE = s.paper_fee_pct
     cash0 = s.paper_starting_cash
     cash, qty, pos = cash0, 0.0, None
     trades: list[float] = []

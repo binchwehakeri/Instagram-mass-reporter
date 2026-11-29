@@ -43,6 +43,18 @@ class Journal:
         )
         self.db.commit()
 
+    def recent_fills(self, limit: int = 20) -> list[dict]:
+        cur = self.db.execute(
+            "SELECT ts,symbol,side,qty,price,fee,reason FROM fills ORDER BY rowid DESC LIMIT ?", (limit,))
+        cols = ["ts", "symbol", "side", "qty", "price", "fee", "reason"]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def recent_events(self, kind: str, limit: int = 20) -> list[dict]:
+        cur = self.db.execute(
+            "SELECT ts,symbol,action,detail,data FROM events WHERE kind=? ORDER BY rowid DESC LIMIT ?", (kind, limit))
+        return [{"ts": r[0], "symbol": r[1], "action": r[2], "detail": r[3], **json.loads(r[4] or "{}")}
+                for r in cur.fetchall()]
+
     def equity(self, mode, equity, cash):
         self.db.execute("INSERT INTO equity VALUES (?,?,?,?)", (self._now(), mode, equity, cash))
         self.db.commit()

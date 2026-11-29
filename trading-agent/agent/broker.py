@@ -13,7 +13,7 @@ from .config import Settings
 
 log = logging.getLogger(__name__)
 
-PAPER_FEE = 0.001       # 0.1% per fill, typical taker fee
+PAPER_FEE = 0.001       # default; the value used is PAPER_FEE_PCT in .env
 PAPER_SLIPPAGE = 0.0005  # 0.05%
 
 
@@ -53,8 +53,12 @@ class Broker:
             if sym not in self.ex.markets:
                 raise SystemExit(f"{sym} is not a market on {s.exchange}")
 
-    def ohlcv(self, symbol: str, limit: int = 300) -> list[list[float]]:
-        return self.ex.fetch_ohlcv(symbol, timeframe=self.s.timeframe, limit=limit)
+    def ohlcv(self, symbol: str, limit: int = 300, timeframe: str | None = None) -> list[list[float]]:
+        return self.ex.fetch_ohlcv(symbol, timeframe=timeframe or self.s.timeframe, limit=limit)
+
+    def ticker(self, symbol: str) -> dict:
+        t = self.ex.fetch_ticker(symbol)
+        return {"last": t.get("last") or t.get("close"), "bid": t.get("bid"), "ask": t.get("ask")}
 
     def price(self, symbol: str) -> float:
         t = self.ex.fetch_ticker(symbol)
@@ -97,7 +101,7 @@ class PaperBroker(Broker):
     def buy(self, symbol: str, qty: float) -> Fill:
         px = self.price(symbol) * (1 + PAPER_SLIPPAGE)
         cost = qty * px
-        fee = cost * PAPER_FEE
+        fee = cost * self.s.paper_fee_pct
         if cost + fee > self.acct["cash"]:
             raise RuntimeError("paper account: insufficient cash")
         base = symbol.split("/")[0]
@@ -111,7 +115,7 @@ class PaperBroker(Broker):
         qty = min(qty, self.acct["held"].get(base, 0.0))
         px = self.price(symbol) * (1 - PAPER_SLIPPAGE)
         proceeds = qty * px
-        fee = proceeds * PAPER_FEE
+        fee = proceeds * self.s.paper_fee_pct
         self.acct["held"][base] = self.acct["held"].get(base, 0.0) - qty
         self.acct["cash"] += proceeds - fee
         self._save()
