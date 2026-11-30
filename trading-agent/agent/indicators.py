@@ -34,11 +34,13 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return tr.ewm(alpha=1 / period, adjust=False).mean()
 
 
-def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+def add_indicators(df: pd.DataFrame, params=None) -> pd.DataFrame:
+    """Add indicator columns. `params` is a strategy.StrategyParams (defaults if None)."""
+    fast, slow, trend = (12, 26, 200) if params is None else (params.ema_fast, params.ema_slow, params.ema_trend)
     df = df.copy()
-    df["ema_fast"] = ema(df["close"], 12)
-    df["ema_slow"] = ema(df["close"], 26)
-    df["ema_trend"] = ema(df["close"], 200)
+    df["ema_fast"] = ema(df["close"], fast)
+    df["ema_slow"] = ema(df["close"], slow)
+    df["ema_trend"] = ema(df["close"], trend)
     df["rsi"] = rsi(df["close"], 14)
     df["atr"] = atr(df, 14)
     df["vol_avg"] = df["volume"].rolling(20).mean()

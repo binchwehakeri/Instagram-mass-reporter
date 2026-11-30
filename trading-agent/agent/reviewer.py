@@ -15,9 +15,9 @@ log = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """\
 You are the risk-aware reviewer inside an automated, long-only crypto spot \
-trading system. A rules-based strategy (EMA 12/26 crossover with a 200 EMA \
-trend filter and RSI filter) proposes trades; you decide whether each one \
-should go ahead.
+trading system. A rules-based strategy (a fast/slow EMA crossover with a \
+long trend-EMA filter and an RSI filter) proposes trades; you decide whether \
+each one should go ahead.
 
 What you control:
 - approve: true to let the trade proceed, false to veto it.

@@ -78,8 +78,9 @@ class TradingAgent:
                 return
 
         # 2. rules-based signal
-        df = ohlcv_to_df(self.broker.ohlcv(sym))
-        sig = generate_signal(sym, df, in_position=pos is not None)
+        params = self.s.strategy
+        df = ohlcv_to_df(self.broker.ohlcv(sym, limit=max(300, params.ema_trend + 100)))
+        sig = generate_signal(sym, df, in_position=pos is not None, params=params)
         log.info("%s: %s (%s) price=%.6g rsi=%s", sym, sig.action, sig.reason, price, sig.metrics.get("rsi"))
         if sig.action == "hold":
             return
