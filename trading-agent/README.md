@@ -88,6 +88,8 @@ What Claude can and cannot do:
 2. Run `python -m agent.telegram`, then send your new bot any message. It prints your chat id; put it in `.env` as `TELEGRAM_CHAT_ID=...`.
 3. Commands: `/status`, `/summary`, `/think`, `/stop`, `/resume`, `/sell_all`, `/help`. Only messages from your chat id are obeyed.
 
+If the log says `telegram ... failed: ConnectTimeout`, your network can't reach `api.telegram.org` (some internet providers, routers, firewalls and antivirus tools block it). Trading carries on without Telegram. To fix it, try another network or a VPN, or set a proxy in `.env` with `HTTPS_PROXY=http://host:port`. The bot token is never written to the log; if it ever leaks, send `/revoke` to @BotFather to get a new one.
+
 **Cost.** Each session is several Claude calls. Expect very roughly $2–6 a day at one session an hour with `claude-opus-5-5`, and about a quarter of that with `THINK_MINUTES=240`. The daily summary reports the actual figure. `CLAUDE_MODEL=claude-sonnet-5-5` is about half the price.
 
 **Does it make money?** Unknown. There is no way to backtest Claude's judgment fairly, so paper trade it for several weeks and compare the "agent vs just holding" line in the daily summary. Set `PAPER_FEE_PCT` to your exchange's real fee (about `0.004` on Kraken Pro) so the paper results are honest.

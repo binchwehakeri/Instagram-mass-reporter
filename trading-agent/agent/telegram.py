@@ -22,9 +22,16 @@ class Telegram:
         self.token, self.chat_id, self.http = token, str(chat_id), http
         self.enabled = bool(token and chat_id)
 
+    def _safe(self, text) -> str:
+        """Error text with the bot token removed (network errors include the full URL)."""
+        return str(text).replace(self.token, "<token>") if self.token else str(text)
+
     def _call(self, method: str, **params) -> dict:
-        r = self.http.post(API.format(token=self.token, method=method), json=params, timeout=20)
-        data = r.json()
+        try:
+            r = self.http.post(API.format(token=self.token, method=method), json=params, timeout=(6, 20))
+            data = r.json()
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(self._safe(f"telegram {method} failed: {type(e).__name__}: {e}")) from None
         if not data.get("ok"):
             raise RuntimeError(f"telegram {method} failed: {data.get('description')}")
         return data
@@ -73,8 +80,13 @@ def main() -> None:
     print("Open Telegram, find your bot, and send it any message (for example: hi). Waiting...")
     offset = 0
     while True:
-        r = requests.post(API.format(token=token, method="getUpdates"), json={"offset": offset, "timeout": 20},
-                          timeout=30).json()
+        try:
+            r = requests.post(API.format(token=token, method="getUpdates"), json={"offset": offset, "timeout": 20},
+                              timeout=(6, 30)).json()
+        except Exception as e:  # noqa: BLE001
+            raise SystemExit("Could not reach api.telegram.org: "
+                             + f"{type(e).__name__}: {e}".replace(token, "<token>")
+                             + "\nYour network may be blocking Telegram. See the README (Telegram setup).") from None
         if not r.get("ok"):
             raise SystemExit(f"Telegram error: {r.get('description')} (is the token correct?)")
         for u in r["result"]:

@@ -239,3 +239,17 @@ def test_idle_and_stopped_skips_claude(s):
     s.kill_switch.touch()
     w.tick()
     assert claude.requests == []
+
+
+def test_telegram_errors_never_contain_the_token(caplog):
+    secret = "123456:SECRET-TOKEN"
+
+    class Http:
+        def post(self, url, json=None, timeout=None):
+            raise ConnectionError(f"Max retries exceeded with url: {url}")
+
+    tg = Telegram(secret, "42", http=Http())
+    with caplog.at_level("WARNING"):
+        tg.send("hello")
+        assert tg.commands(0) == ([], 0)
+    assert caplog.text and secret not in caplog.text and "<token>" in caplog.text
