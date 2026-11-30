@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import socket
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -344,6 +346,25 @@ class Worker:
             time.sleep(10)
 
 
+ALREADY_RUNNING_EXIT = 3
+_LOCK_PORTS = {"paper": 47611, "live": 47612}
+
+
+def single_instance(mode: str):
+    """Hold a local port for the life of the process so a second worker for the same mode
+    cannot start. Returns the socket (keep a reference), or None if one is already running."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: forbid sharing the port
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        sock.bind(("127.0.0.1", _LOCK_PORTS.get(mode, 47613)))
+        sock.listen(1)
+    except OSError:
+        sock.close()
+        return None
+    return sock
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -356,6 +377,10 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     s = Settings()
+    lock = None if args.once else single_instance(s.mode)
+    if not args.once and lock is None:
+        print(f"A {s.mode} worker is already running on this computer. Not starting a second one.")
+        sys.exit(ALREADY_RUNNING_EXIT)
     w = Worker(s)
     if s.mode == "live":
         log.warning("*** LIVE TRADING on %s with real money: %s ***", s.exchange, ", ".join(s.symbols))

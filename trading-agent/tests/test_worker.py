@@ -253,3 +253,20 @@ def test_telegram_errors_never_contain_the_token(caplog):
         tg.send("hello")
         assert tg.commands(0) == ([], 0)
     assert caplog.text and secret not in caplog.text and "<token>" in caplog.text
+
+
+def test_only_one_worker_per_mode():
+    from agent.worker import single_instance
+
+    first = single_instance("paper")
+    assert first is not None
+    try:
+        assert single_instance("paper") is None      # second paper worker refused
+        other = single_instance("live")               # a different mode is independent
+        assert other is not None
+        other.close()
+    finally:
+        first.close()
+    again = single_instance("paper")                  # released when the first one exits
+    assert again is not None
+    again.close()

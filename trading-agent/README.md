@@ -90,6 +90,8 @@ What Claude can and cannot do:
 
 If the log says `telegram ... failed: ConnectTimeout`, your network can't reach `api.telegram.org` (some internet providers, routers, firewalls and antivirus tools block it). Trading carries on without Telegram. To fix it, try another network or a VPN, or set a proxy in `.env` with `HTTPS_PROXY=http://host:port`. The bot token is never written to the log; if it ever leaks, send `/revoke` to @BotFather to get a new one.
 
+**Start with Windows.** In PowerShell, inside `trading-agent`, run `.\install_autostart.ps1`. It puts a shortcut to `run_worker.bat` in your Startup folder, so the worker starts minimized each time you sign in. Turn it off with `.\install_autostart.ps1 -Remove`. Only one worker per mode can run at a time; a second one exits by itself.
+
 **Cost.** Each session is several Claude calls. Expect very roughly $2–6 a day at one session an hour with `claude-opus-5-5`, and about a quarter of that with `THINK_MINUTES=240`. The daily summary reports the actual figure. `CLAUDE_MODEL=claude-sonnet-5-5` is about half the price.
 
 **Does it make money?** Unknown. There is no way to backtest Claude's judgment fairly, so paper trade it for several weeks and compare the "agent vs just holding" line in the daily summary. Set `PAPER_FEE_PCT` to your exchange's real fee (about `0.004` on Kraken Pro) so the paper results are honest.
@@ -156,6 +158,7 @@ The tests use a fake broker and a fake reviewer, so they need no network and no 
 | `agent/tools.py` | The tools Claude can call in worker mode, with the limits enforced |
 | `agent/telegram.py` | Telegram alerts and commands; `python -m agent.telegram` finds your chat id |
 | `run_worker.bat` | Windows launcher that restarts the worker if it stops |
+| `install_autostart.ps1` | Turns starting the worker at Windows sign-in on or off |
 | `agent/backtest.py` | Historical test of rules plus risk limits |
 | `agent/tune.py` | Settings search with a train/test split |
 | `agent/journal.py` | SQLite audit log |
