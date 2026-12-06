@@ -137,18 +137,19 @@ class TradingAgent:
             fill = self.broker.buy(sym, qty)
             stop, tp = self.risk.stops_for(fill.price, sig.atr)
             self.state.positions[sym] = Position(fill.qty, fill.price, stop, tp,
-                                                 datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                                                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                                 entry_fee=fill.fee)
             self.risk.record_trade()
             self.journal.fill(self.s.mode, fill, sig.reason)
             log.warning("%s: BOUGHT %.8g @ %.6g (stop %.6g, target %.6g)", sym, fill.qty, fill.price, stop, tp)
 
     def _close(self, sym: str, pos: Position, reason: str) -> None:
         fill = self.broker.sell(sym, pos.qty)
-        pnl = (fill.price - pos.entry) * fill.qty - fill.fee
+        pnl = (fill.price - pos.entry) * fill.qty - fill.fee - pos.entry_fee  # net of both fees
         del self.state.positions[sym]
         self.risk.record_trade()
         self.journal.fill(self.s.mode, fill, reason)
-        log.warning("%s: SOLD %.8g @ %.6g - %s - P&L %+.2f", sym, fill.qty, fill.price, reason, pnl)
+        log.warning("%s: SOLD %.8g @ %.6g - %s - P&L after fees %+.2f", sym, fill.qty, fill.price, reason, pnl)
 
 
 def main() -> None:

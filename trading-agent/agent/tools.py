@@ -258,7 +258,8 @@ class Toolbox:
         # keep the same stop/target distances from the actual fill price
         stop, tp = fill.price - dist, fill.price + (take_profit_price - price)
         self.risk.state.positions[symbol] = Position(fill.qty, fill.price, stop, tp,
-                                                     datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                                                     datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                                     entry_fee=fill.fee)
         self.risk.record_trade()
         self.traded = True
         self.journal.fill(self.s.mode, fill, reason)
@@ -282,14 +283,16 @@ class Toolbox:
         if (pos.qty - qty) * price < self.s.min_order_usd:  # don't leave dust behind
             qty = pos.qty
         fill = self.broker.sell(symbol, qty)
-        pnl = (fill.price - pos.entry) * fill.qty - fill.fee
-        pct = (fill.price / pos.entry - 1) * 100
+        # P&L is net of both fees: this sale's fee and the matching share of the buy fee
+        buy_fee = pos.entry_fee * min(1.0, fill.qty / pos.qty) if pos.qty else 0.0
+        pnl = (fill.price - pos.entry) * fill.qty - fill.fee - buy_fee
+        pct = pnl / (pos.entry * fill.qty + buy_fee) * 100
         remaining = pos.qty - fill.qty
         if remaining * price < self.s.min_order_usd:
             del self.risk.state.positions[symbol]
             remaining = 0.0
         else:
-            pos.qty = remaining
+            pos.qty, pos.entry_fee = remaining, pos.entry_fee - buy_fee
         self.risk.record_trade()
         self.traded = True
         self.journal.fill(self.s.mode, fill, reason)
@@ -297,7 +300,7 @@ class Toolbox:
                            {"qty": fill.qty, "entry": pos.entry, "exit": fill.price, "pnl": round(pnl, 2),
                             "pnl_pct": round(pct, 2), "opened_at": pos.opened_at})
         self.notify(f"SELL {symbol}\n{fill.qty:.6g} @ {fill.price:.6g}\n"
-                    f"P&L {pnl:+.2f} {self.s.quote_currency} ({pct:+.2f}%)\nWhy: {reason}")
+                    f"P&L after fees {pnl:+.2f} {self.s.quote_currency} ({pct:+.2f}%)\nWhy: {reason}")
         return {"sold_qty": fill.qty, "price": fill.price, "pnl": round(pnl, 2), "pnl_pct": round(pct, 2),
                 "remaining_qty": remaining}
 

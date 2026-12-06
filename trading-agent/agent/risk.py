@@ -22,6 +22,7 @@ class Position:
     stop: float
     take_profit: float
     opened_at: str
+    entry_fee: float = 0.0  # buy fee still attached to the open quantity, in quote currency
 
 
 @dataclass

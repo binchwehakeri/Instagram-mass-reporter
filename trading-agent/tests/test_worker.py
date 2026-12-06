@@ -182,6 +182,45 @@ def test_partial_sell_and_history(s):
     assert json.loads(out)["count"] == 1
 
 
+def test_reported_pnl_is_net_of_both_fees(s):
+    class FeeBroker(FakeBroker):
+        def buy(self, symbol, qty):
+            f = super().buy(symbol, qty)
+            f.fee = qty * self.px * 0.004
+            self.cash -= f.fee
+            return f
+
+        def sell(self, symbol, qty):
+            f = super().sell(symbol, qty)
+            f.fee = qty * self.px * 0.004
+            self.cash -= f.fee
+            return f
+
+    tg, broker = FakeTelegram(), FeeBroker(s)
+    w = Worker(s, broker=broker, client=FakeClaude([]), telegram=tg)
+    w.guard()
+    w.tools.run("buy", BUY)                      # 10 BTC at 100 = 1000, buy fee 4
+    assert w.risk.state.positions["BTC/USDT"].entry_fee == pytest.approx(4.0)
+    broker.px = 106.0
+    out, _ = w.tools.run("sell", {"symbol": "BTC/USDT", "fraction": 0.5, "reason": "half"})
+    half = json.loads(out)                       # 5 * 6 = 30 gross, sell fee 2.12, half the buy fee 2
+    assert half["pnl"] == pytest.approx(25.88) and half["pnl_pct"] == pytest.approx(25.88 / 502 * 100, abs=0.01)
+    out, _ = w.tools.run("sell", {"symbol": "BTC/USDT", "reason": "rest"})
+    assert json.loads(out)["pnl"] == pytest.approx(25.88)
+    # the reported P&L of all sales equals the real change in the account
+    assert broker.cash - 10_000 == pytest.approx(2 * 25.88)
+    assert "P&L after fees +25.88" in tg.sent[-1]
+
+
+def test_position_saved_before_entry_fee_existed_still_loads(s):
+    from agent.risk import RiskState
+
+    path = s.data_dir / "old_state.json"
+    path.write_text(json.dumps({"positions": {"BTC/USDT": {
+        "qty": 1.0, "entry": 100.0, "stop": 96.0, "take_profit": 110.0, "opened_at": "2026-12-01T00:00:00+00:00"}}}))
+    assert RiskState.load(path).positions["BTC/USDT"].entry_fee == 0.0
+
+
 def test_notes_persist_into_next_briefing(s):
     w, *_ = make(s, [])
     w.tools.run("save_note", {"text": "Breakouts on low volume failed twice."})
