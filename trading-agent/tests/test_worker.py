@@ -309,3 +309,197 @@ def test_only_one_worker_per_mode():
     again = single_instance("paper")                  # released when the first one exits
     assert again is not None
     again.close()
+
+
+# ---------------------------------------------------------------- problems and recovery
+class FailingClaude:
+    """Raises the given errors in turn, then answers normally."""
+
+    def __init__(self, errors):
+        self.errors, self.calls = list(errors), 0
+        self.beta = NS(messages=NS(create=self._create))
+
+    def _create(self, **kw):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return response([text("All quiet.")], "end_turn")
+
+
+def api_error(cls, status, message):
+    return cls(message, response=NS(status_code=status, request=None, headers={}), body=None)
+
+
+def test_a_short_outage_is_retried_quietly_and_a_long_one_is_reported_once(s, monkeypatch):
+    import anthropic
+
+    import agent.worker as worker_mod
+
+    down = anthropic.APIConnectionError(request=None)
+    tg, claude = FakeTelegram(), FailingClaude([down, down, down])
+    w = Worker(s, broker=FakeBroker(s), client=claude, telegram=tg)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(worker_mod.time, "time", lambda: clock[0])
+
+    w.tick()                                   # first failure: nothing sent, retry booked for 10 minutes later
+    assert not any("Problem" in m for m in tg.sent)
+    assert w.state["last_think"] == pytest.approx(clock[0] - s.think_minutes * 60 + 600)
+
+    clock[0] += 30 * 60                        # still down half an hour later: now the owner is told, in plain words
+    w.tick()
+    problems = [m for m in tg.sent if "Problem" in m]
+    assert len(problems) == 1 and "cannot reach Claude" in problems[0] and "30 minutes" in problems[0]
+
+    clock[0] += 10 * 60                        # and not told again every retry
+    w.tick()
+    assert len([m for m in tg.sent if "Problem" in m]) == 1
+
+    clock[0] += 10 * 60                        # back up
+    w.tick()
+    assert any("working again" in m for m in tg.sent) and claude.calls == 4
+
+
+def test_out_of_credit_is_reported_at_once_in_plain_words(s):
+    import anthropic
+
+    broke = api_error(anthropic.BadRequestError, 400, "Your credit balance is too low to access the Anthropic API.")
+    tg = FakeTelegram()
+    w = Worker(s, broker=FakeBroker(s), client=FailingClaude([broke]), telegram=tg)
+    w.tick()
+    assert any("credit has run out" in m and "console.anthropic.com" in m for m in tg.sent)
+
+
+def test_guard_price_outage_is_quiet_then_reported(s, monkeypatch):
+    import ccxt
+
+    import agent.worker as worker_mod
+
+    class FlakyBroker(FakeBroker):
+        down = False
+
+        def price(self, symbol):
+            if self.down:
+                raise ccxt.RequestTimeout("kraken GET https://api.kraken.com/0/public/Ticker")
+            return self.px
+
+    tg, broker = FakeTelegram(), FlakyBroker(s)
+    w = Worker(s, broker=broker, client=FakeClaude([]), telegram=tg)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(worker_mod.time, "time", lambda: clock[0])
+    w.state["last_think"] = 9e12               # no Claude session in this test
+    w.tick()
+    broker.down = True
+    clock[0] += s.guard_seconds
+    w.tick()
+    assert not any("Problem" in m for m in tg.sent)
+    assert w.state["last_guard"] == pytest.approx(clock[0] - s.guard_seconds + 60)   # tries again in a minute
+    clock[0] += 11 * 60
+    w.tick()
+    told = [m for m in tg.sent if "Problem" in m]
+    assert len(told) == 1 and "cannot get prices" in told[0] and "not being checked" in told[0]
+    broker.down = False
+    clock[0] += 60
+    w.tick()
+    assert any("working again" in m for m in tg.sent)
+
+
+def test_price_requests_retry_network_hiccups_but_orders_do_not(monkeypatch):
+    import ccxt
+
+    import agent.broker as broker_mod
+
+    monkeypatch.setattr(broker_mod.time, "sleep", lambda _s: None)
+
+    class Ex:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch_ticker(self, symbol):
+            self.calls += 1
+            if self.calls < 3:
+                raise ccxt.RequestTimeout("timeout")
+            return {"last": 123.0}
+
+    b = object.__new__(Broker)
+    b.s, b.ex = NS(exchange="kraken"), Ex()
+    assert b.price("BTC/USD") == 123.0 and b.ex.calls == 3
+
+    class Dead:
+        calls = 0
+
+        def fetch_ticker(self, symbol):
+            Dead.calls += 1
+            raise ccxt.RequestTimeout("timeout")
+
+    b.ex = Dead()
+    with pytest.raises(ccxt.NetworkError):
+        b.price("BTC/USD")
+    assert Dead.calls == 3                      # gives up after the retries
+    import inspect
+
+    assert "_read" not in inspect.getsource(broker_mod.LiveBroker._order)   # an order is never sent twice
+
+
+def test_telegram_poll_backs_off_when_unreachable(monkeypatch):
+    import agent.telegram as tg_mod
+
+    class Http:
+        calls, down = 0, True
+
+        def post(self, url, json=None, timeout=None):
+            Http.calls += 1
+            if Http.down:
+                raise ConnectionError("no route")
+            return NS(json=lambda: {"ok": True, "result": []})
+
+    clock = [1000.0]
+    monkeypatch.setattr(tg_mod.time, "time", lambda: clock[0])
+    tg = Telegram("t", "42", http=Http())
+    for _ in range(5):                          # five worker ticks, one real attempt
+        assert tg.commands(7) == ([], 7)
+    assert Http.calls == 1
+    clock[0] += 60
+    Http.down = False
+    assert tg.commands(7) == ([], 7) and Http.calls == 2
+    assert tg.commands(7) == ([], 7) and Http.calls == 3   # back to polling every tick
+
+
+def test_worker_waits_for_the_internet_at_startup(s, monkeypatch):
+    import ccxt
+
+    import agent.worker as worker_mod
+
+    attempts = []
+
+    class FakeWorker:
+        def __init__(self, settings):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise ccxt.NetworkError("kraken GET https://api.kraken.com/0/public/Assets")
+
+    monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    monkeypatch.setattr(worker_mod.time, "sleep", lambda _s: None)
+    assert isinstance(worker_mod.start_worker(s), FakeWorker) and len(attempts) == 3
+    attempts.clear()
+    with pytest.raises(SystemExit, match="cannot get prices"):
+        worker_mod.start_worker(s, wait=False)
+
+
+def test_log_file_is_written(s):
+    import logging
+
+    import agent.worker as worker_mod
+
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        worker_mod.setup_logging(s)
+        logging.getLogger("worker").warning("hello \u2192 log")
+        for h in root.handlers:
+            h.flush()
+        assert "hello \u2192 log" in (s.data_dir / "worker.log").read_text(encoding="utf-8")
+    finally:
+        for h in root.handlers[:]:
+            if h not in before:
+                root.removeHandler(h)
+                h.close()

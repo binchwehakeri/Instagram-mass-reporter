@@ -21,6 +21,7 @@ class Telegram:
     def __init__(self, token: str, chat_id: str, http=requests):
         self.token, self.chat_id, self.http = token, str(chat_id), http
         self.enabled = bool(token and chat_id)
+        self._poll_failures, self._poll_after = 0, 0.0
 
     def _safe(self, text) -> str:
         """Error text with the bot token removed (network errors include the full URL)."""
@@ -49,11 +50,20 @@ class Telegram:
         """Return (commands from the owner's chat, next offset). Other chats are ignored."""
         if not self.enabled:
             return [], offset
+        if time.time() < self._poll_after:  # Telegram was unreachable a moment ago: don't hammer it
+            return [], offset
         try:
             updates = self._call("getUpdates", offset=offset, timeout=0, allowed_updates=["message"])["result"]
         except Exception as e:  # noqa: BLE001
-            log.warning("telegram poll failed: %s", e)
+            self._poll_failures += 1
+            wait = min(300, 15 * 2 ** min(self._poll_failures, 5))
+            self._poll_after = time.time() + wait
+            if self._poll_failures == 1 or self._poll_failures % 20 == 0:  # say it once, not every 10 seconds
+                log.warning("telegram poll failed: %s (trading carries on; trying again every %ss or so)", e, wait)
             return [], offset
+        if self._poll_failures:
+            log.info("telegram is reachable again")
+            self._poll_failures, self._poll_after = 0, 0.0
         cmds = []
         for u in updates:
             offset = max(offset, u["update_id"] + 1)

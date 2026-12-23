@@ -18,8 +18,11 @@ import socket
 import sys
 import time
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 
 import anthropic
+import ccxt
+import requests
 
 from .broker import Broker, make_broker
 from .config import Settings
@@ -57,6 +60,10 @@ falling knives, and do not chase a candle that has already run.
 - Place the stop where the trade idea is proven wrong (below a recent swing low \
 or a multiple of ATR), not at a round percentage. Then check the reward: the \
 target should be realistic given recent highs.
+- Size: when a setup passes your checks, ask for the full size (size_fraction \
+1.0). The code already limits the loss per trade and the position size, so a \
+good trade should use what the limits allow. Go smaller only for a specific \
+reason, and say what it is.
 - Manage open positions actively: raise the stop as a trade moves in your favour; \
 exit early if the reason for the trade is gone.
 - Be honest about uncertainty. If the data is mixed, wait.
@@ -78,6 +85,33 @@ HELP = ("Commands:\n/status - balance, positions, today's P&L\n/summary - full d
         "/think - run a Claude session now\n/stop - block new buys (stops still work)\n"
         "/resume - allow buys again\n/sell_all - sell everything and block new buys\n/help")
 
+# A temporary problem (internet down, servers busy) is retried quietly and only
+# reported on Telegram if it lasts this long, in seconds.
+QUIET_FOR = {"guard": 10 * 60, "session": 25 * 60}
+REPEAT_ALERT_SECONDS = 6 * 3600
+WHAT = {"guard": "the stop-loss check", "session": "the Claude session"}
+
+
+def explain(e: Exception, exchange: str = "the exchange") -> tuple[str, bool]:
+    """Turn an exception into (plain-language text, is_temporary)."""
+    msg = str(e)
+    if isinstance(e, anthropic.APIStatusError):
+        if "credit balance" in msg.lower():
+            return ("your Claude API credit has run out. Add credit at console.anthropic.com (Billing). "
+                    "Stop-losses keep working; Claude sessions start again by themselves after you top up."), False
+        if isinstance(e, anthropic.AuthenticationError):
+            return "the Claude API key was rejected. Check ANTHROPIC_API_KEY in .env, then restart the worker.", False
+        if isinstance(e, anthropic.RateLimitError) or e.status_code >= 500:
+            return "Claude's servers are busy.", True
+        return f"Claude API error {e.status_code}: {msg[:300]}", False
+    if isinstance(e, anthropic.APIConnectionError):
+        return "cannot reach Claude's servers (is the internet down?).", True
+    if isinstance(e, ccxt.NetworkError):
+        return f"cannot get prices from {exchange} (internet down, or {exchange} is busy).", True
+    if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout, ConnectionError, TimeoutError)):
+        return "the internet connection failed.", True
+    return f"{type(e).__name__}: {msg[:300]}", False
+
 
 class Worker:
     def __init__(self, s: Settings, broker: Broker | None = None, client=None, telegram: Telegram | None = None):
@@ -93,6 +127,7 @@ class Worker:
         self.state: dict = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self.tools = Toolbox(s, self.broker, self.risk, self.journal, self.state, notify=self.tg.send)
         self._last_error_note = 0.0
+        self._fails: dict[str, dict] = {}  # kind -> {"since": first failure, "told": last Telegram alert}
 
     # ------------------------------------------------------------ persistence
     def save(self) -> None:
@@ -296,6 +331,32 @@ class Worker:
             self._last_error_note = time.time()
             self.tg.send(f"Problem: {text}"[:1000])
 
+    def _failed(self, kind: str, e: Exception) -> None:
+        """Record a failed guard check or session. Temporary problems are retried quietly at first."""
+        text, temporary = explain(e, self.s.exchange)
+        now = time.time()
+        f = self._fails.setdefault(kind, {"since": now, "told": 0.0})
+        lasted = now - f["since"]
+        if temporary and lasted < QUIET_FOR[kind]:
+            log.warning("%s failed, will retry: %s", WHAT[kind], text)
+            return
+        log.error("%s failed: %s", WHAT[kind], text)
+        if now - f["told"] >= REPEAT_ALERT_SECONDS:
+            f["told"] = now
+            note = f"Problem with {WHAT[kind]}: {text}"
+            if temporary:
+                note += f" It has not worked for {int(lasted // 60)} minutes. I keep retrying."
+            if kind == "guard":
+                note += " Stop-losses are not being checked until this is fixed."
+            self.tg.send(note[:1000])
+
+    def _recovered(self, kind: str) -> None:
+        f = self._fails.pop(kind, None)
+        if f:
+            log.info("%s is working again", WHAT[kind])
+            if f["told"]:
+                self.tg.send(f"Good news: {WHAT[kind]} is working again.")
+
     # ------------------------------------------------------------ main loop
     def tick(self) -> None:
         now = time.time()
@@ -310,9 +371,11 @@ class Worker:
         if now - self.state.get("last_guard", 0) >= self.s.guard_seconds:
             try:
                 self.guard()
+                self._recovered("guard")
             except Exception as e:  # noqa: BLE001
-                log.exception("guard failed")
-                self._error(f"guard check failed: {e}")
+                self.state["last_guard"] = now - self.s.guard_seconds + 60  # try again in a minute
+                log.debug("guard failed", exc_info=True)
+                self._failed("guard", e)
 
         if now - self.state.get("last_think", 0) >= self.s.think_minutes * 60:
             idle_and_stopped = self.s.kill_switch.exists() and not self.risk.state.positions
@@ -321,10 +384,11 @@ class Worker:
             else:
                 try:
                     self.think()
+                    self._recovered("session")
                 except Exception as e:  # noqa: BLE001
                     self.state["last_think"] = now - self.s.think_minutes * 60 + 600  # retry in 10 minutes
-                    log.exception("session failed")
-                    self._error(f"Claude session failed: {e}")
+                    log.debug("session failed", exc_info=True)
+                    self._failed("session", e)
 
         today = _now().strftime("%Y-%m-%d")
         if _now().hour >= self.s.summary_hour_utc and self.state.get("last_summary_day") != today:
@@ -369,19 +433,55 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def setup_logging(s: Settings) -> None:
+    """Log to the window and to data/worker.log (kept small), so errors can be looked up later."""
+    fmt = "%(asctime)s %(levelname)s %(message)s"
+    logging.basicConfig(level=logging.INFO, format=fmt)
+    for noisy in ("httpx", "httpx2", "httpcore", "httpcore2"):  # one line per web request is too much
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    for stream in (sys.stdout, sys.stderr):  # a character the window can't show must not crash a log line
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(s.data_dir / "worker.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        fh.setFormatter(logging.Formatter(fmt))
+        logging.getLogger().addHandler(fh)
+    except OSError as e:
+        log.warning("could not open the log file: %s", e)
+
+
+def start_worker(s: Settings, wait: bool = True) -> "Worker":
+    """Create the worker. At Windows sign-in the internet is often not up yet: wait for it instead of crashing."""
+    while True:
+        try:
+            return Worker(s)
+        except anthropic.AnthropicError as e:
+            if isinstance(e, anthropic.APIError):
+                raise
+            raise SystemExit(f"Cannot start: {e}\nPut ANTHROPIC_API_KEY=... in the .env file.") from None
+        except (ccxt.NetworkError, requests.exceptions.ConnectionError, ConnectionError, TimeoutError) as e:
+            text, _ = explain(e, s.exchange)
+            if not wait:
+                raise SystemExit(f"Cannot start: {text}") from None
+            log.warning("Not started yet: %s Trying again in 30 seconds.", text)
+            time.sleep(30)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Autonomous Claude trading worker")
     ap.add_argument("--once", action="store_true", help="one guard check and one Claude session, then exit")
     args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-
     s = Settings()
+    setup_logging(s)
+
     lock = None if args.once else single_instance(s.mode)
     if not args.once and lock is None:
         print(f"A {s.mode} worker is already running on this computer. Not starting a second one.")
         sys.exit(ALREADY_RUNNING_EXIT)
-    w = Worker(s)
+    w = start_worker(s, wait=not args.once)
     if s.mode == "live":
         log.warning("*** LIVE TRADING on %s with real money: %s ***", s.exchange, ", ".join(s.symbols))
     else:

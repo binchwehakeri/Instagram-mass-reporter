@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,7 @@ class Fill:
     fee: float  # in quote currency
     order_id: str = ""
 
+READ_RETRY_WAITS = (1, 3)  # seconds between retries of a failed price/candle request
 
 def make_exchange(s: Settings, with_keys: bool) -> ccxt.Exchange:
     cls = getattr(ccxt, s.exchange, None)
@@ -53,15 +55,25 @@ class Broker:
             if sym not in self.ex.markets:
                 raise SystemExit(f"{sym} is not a market on {s.exchange}")
 
+    def _read(self, fn, *args, **kwargs):
+        """Call a market-data method, retrying short network hiccups. Never used for orders."""
+        for wait in READ_RETRY_WAITS:
+            try:
+                return fn(*args, **kwargs)
+            except ccxt.NetworkError as e:
+                log.info("%s: network hiccup (%s), retrying in %ss", self.s.exchange, type(e).__name__, wait)
+                time.sleep(wait)
+        return fn(*args, **kwargs)
+
     def ohlcv(self, symbol: str, limit: int = 300, timeframe: str | None = None) -> list[list[float]]:
-        return self.ex.fetch_ohlcv(symbol, timeframe=timeframe or self.s.timeframe, limit=limit)
+        return self._read(self.ex.fetch_ohlcv, symbol, timeframe=timeframe or self.s.timeframe, limit=limit)
 
     def ticker(self, symbol: str) -> dict:
-        t = self.ex.fetch_ticker(symbol)
+        t = self._read(self.ex.fetch_ticker, symbol)
         return {"last": t.get("last") or t.get("close"), "bid": t.get("bid"), "ask": t.get("ask")}
 
     def price(self, symbol: str) -> float:
-        t = self.ex.fetch_ticker(symbol)
+        t = self._read(self.ex.fetch_ticker, symbol)
         return float(t.get("last") or t["close"])
 
     def balances(self) -> tuple[float, dict[str, float]]:
@@ -93,7 +105,9 @@ class PaperBroker(Broker):
             self._save()
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps(self.acct, indent=2))
+        tmp = self.path.with_suffix(".tmp")  # write-then-rename: a crash can't leave half a file
+        tmp.write_text(json.dumps(self.acct, indent=2))
+        tmp.replace(self.path)
 
     def balances(self) -> tuple[float, dict[str, float]]:
         return self.acct["cash"], dict(self.acct["held"])

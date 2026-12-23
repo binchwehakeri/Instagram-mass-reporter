@@ -92,6 +92,18 @@ If the log says `telegram ... failed: ConnectTimeout`, your network can't reach 
 
 **Start with Windows.** In PowerShell, inside `trading-agent`, run `.\install_autostart.ps1`. It puts a shortcut to `run_worker.bat` in your Startup folder, so the worker starts minimized each time you sign in. Turn it off with `.\install_autostart.ps1 -Remove`. Only one worker per mode can run at a time; a second one exits by itself.
 
+**How much it invests.** Three settings in `.env` decide the size of every buy; the smallest one wins:
+
+| Setting | Default | A bit more | Meaning |
+|---|---|---|---|
+| `MAX_POSITION_PCT` | `0.10` | `0.20` | Most of the account in one coin |
+| `MAX_TOTAL_EXPOSURE_PCT` | `0.30` | `0.50` | Most of the account in crypto at once |
+| `RISK_PER_TRADE_PCT` | `0.01` | `0.01` | Most of the account lost if a stop-loss is hit |
+
+In practice `MAX_POSITION_PCT` is the one that limits a trade. Raising it makes wins and losses bigger by the same factor; it does not make the agent trade more often. Restart the worker after changing `.env`.
+
+**When something goes wrong.** Short internet or exchange outages are retried quietly. You get a Telegram message only when a problem lasts (about 10 minutes for the stop-loss check, 25 for Claude sessions) or needs you, such as Claude API credit running out, and another message when it works again. Everything is also written to `data/worker.log`; the last 30 lines of that file are the thing to look at, or to show someone, when you need help.
+
 **Cost.** Each session is several Claude calls. Expect very roughly $2–6 a day at one session an hour with `claude-opus-5-5`, and about a quarter of that with `THINK_MINUTES=240`. The daily summary reports the actual figure. `CLAUDE_MODEL=claude-sonnet-5-5` is about half the price.
 
 **Does it make money?** Unknown. There is no way to backtest Claude's judgment fairly, so paper trade it for several weeks and compare the "agent vs just holding" line in the daily summary. Set `PAPER_FEE_PCT` to your exchange's real fee (about `0.004` on Kraken Pro) so the paper results are honest.
